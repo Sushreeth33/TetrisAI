@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
+import pygame
 
 # Board dimensions (21 rows x 10 columns matches standard visible playfield + spawn buffer)
 GRID_ROWS = 21
@@ -12,10 +14,27 @@ GRID_COLS = 10
 SPAWN_X = 3
 SPAWN_Y = 0
 
+# Rendering geometry (pixels)
+CELL_SIZE = 30
+PADDING = CELL_SIZE
+GRID_GAP = 1
+SIDEBAR_WIDTH = PADDING + 4 * CELL_SIZE
+BOARD_PIXEL_HEIGHT = CELL_SIZE * GRID_ROWS + 2 * PADDING
+BOARD_PIXEL_WIDTH = CELL_SIZE * GRID_COLS + SIDEBAR_WIDTH + 2 * PADDING
+
+# Classic Tetris line-clear scoring
+LINE_CLEAR_SCORES: Dict[int, int] = {
+    1: 40,
+    2: 100,
+    3: 300,
+    4: 1200,
+}
+
 # Modern dark-mode color palette (RGB)
 EMPTY_CELL_COLOR = (18, 22, 30)
 FRAME_BG_COLOR = (30, 36, 48)
 TEXT_COLOR = (232, 236, 244)
+MUTED_TEXT_COLOR = (148, 163, 184)
 
 # Tetromino definitions on a 4x4 local grid (indices 0..15)
 TETROMINO_SHAPES: Dict[int, List[List[int]]] = {
@@ -204,3 +223,150 @@ class TetrisEngine:
         self.current_piece = None
         self.can_hold = True
         self.score += highest_row
+
+    def hard_drop(self) -> None:
+        """Drop the active piece straight down until it locks."""
+        while self.move_down():
+            pass
+
+    def hold_piece(self) -> bool:
+        """Swap the active piece with the held slot once per drop."""
+        if not self.can_hold or self.current_piece is None:
+            return False
+
+        if self.held_piece is None:
+            self.held_piece = self.current_piece
+            self.current_piece = None
+        else:
+            self.current_piece, self.held_piece = self.held_piece, self.current_piece
+
+        self.held_piece.x = SPAWN_X
+        self.held_piece.y = SPAWN_Y
+        self.held_piece.rotation = 0
+        self.can_hold = False
+        return True
+
+    def clear_lines(self) -> int:
+        """Remove completed rows, shift upper rows down, and update score."""
+        remaining_rows = [row for row in self.grid if 0 in row]
+        lines_cleared = GRID_ROWS - len(remaining_rows)
+
+        if lines_cleared > 0:
+            empty_rows = [[0] * GRID_COLS for _ in range(lines_cleared)]
+            self.grid = empty_rows + remaining_rows
+            self.score += LINE_CLEAR_SCORES.get(lines_cleared, 0)
+
+        return lines_cleared
+
+    def step(self, surface: Optional[pygame.Surface] = None) -> bool:
+        """Advance one simulation tick: spawn if needed, clear lines, and render.
+
+        Returns False once game over is reached.
+        """
+        if self.current_piece is None:
+            if not self.spawn_piece():
+                return False
+
+        cleared = self.clear_lines()
+        self.recent_clears.append(cleared)
+        if len(self.recent_clears) > 2:
+            self.recent_clears.pop(0)
+
+        if self.render and surface is not None:
+            self.draw(surface)
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Pygame Rendering
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _get_font(size: int) -> pygame.font.Font:
+        if not pygame.font.get_init():
+            pygame.font.init()
+        return pygame.font.Font(None, size)
+
+    def _draw_cell(
+        self,
+        surface: pygame.Surface,
+        col: int,
+        row: int,
+        color: Tuple[int, int, int],
+        offset_x: int = 0,
+        offset_y: int = 0,
+    ) -> None:
+        rect = pygame.Rect(
+            self.board_x + offset_x + col * CELL_SIZE + PADDING,
+            self.board_y + offset_y + row * CELL_SIZE + PADDING,
+            CELL_SIZE - GRID_GAP,
+            CELL_SIZE - GRID_GAP,
+        )
+        pygame.draw.rect(surface, color, rect)
+
+    def _draw_preview_box(
+        self,
+        surface: pygame.Surface,
+        label: str,
+        piece: Optional[Tetromino],
+        top_row_offset: int,
+        label_font: pygame.font.Font,
+    ) -> None:
+        sidebar_x = (GRID_COLS * CELL_SIZE) + PADDING
+        label_surf = label_font.render(label, True, MUTED_TEXT_COLOR)
+        surface.blit(
+            label_surf,
+            (
+                self.board_x + sidebar_x + PADDING,
+                self.board_y + top_row_offset * CELL_SIZE + PADDING - 22,
+            ),
+        )
+
+        active_cells = (
+            set(TETROMINO_SHAPES[piece.kind][0]) if piece is not None else set()
+        )
+        for row in range(4):
+            for col in range(4):
+                cell_idx = row * 4 + col
+                color = (
+                    TETROMINO_COLORS[piece.kind]
+                    if piece is not None and cell_idx in active_cells
+                    else EMPTY_CELL_COLOR
+                )
+                self._draw_cell(
+                    surface,
+                    col,
+                    row,
+                    color,
+                    offset_x=sidebar_x,
+                    offset_y=top_row_offset * CELL_SIZE,
+                )
+
+    def draw(self, surface: pygame.Surface) -> None:
+        """Render the board background, locked blocks, active piece, and HUD."""
+        board_rect = pygame.Rect(
+            self.board_x, self.board_y, BOARD_PIXEL_WIDTH, BOARD_PIXEL_HEIGHT
+        )
+        pygame.draw.rect(surface, FRAME_BG_COLOR, board_rect)
+
+        for row in range(GRID_ROWS):
+            for col in range(GRID_COLS):
+                color = TETROMINO_COLORS[self.grid[row][col]]
+                self._draw_cell(surface, col, row, color)
+
+        if self.current_piece is not None:
+            for col, row in self.current_piece.occupied_coords():
+                if not self.is_out_of_bounds(col, row):
+                    self._draw_cell(surface, col, row, self.current_piece.color)
+
+        label_font = self._get_font(int(CELL_SIZE * 0.8))
+        score_font = self._get_font(int(CELL_SIZE * 1.4))
+
+        self._draw_preview_box(surface, "NEXT", self.next_piece, 1, label_font)
+        self._draw_preview_box(surface, "HOLD", self.held_piece, 7, label_font)
+
+        sidebar_x = self.board_x + (GRID_COLS * CELL_SIZE) + 2 * PADDING
+        score_y = self.board_y + 13 * CELL_SIZE + PADDING
+        surface.blit(label_font.render("SCORE", True, MUTED_TEXT_COLOR), (sidebar_x, score_y))
+        surface.blit(score_font.render(str(self.score), True, TEXT_COLOR), (sidebar_x, score_y + 24))
+
