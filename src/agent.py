@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import pickle
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import neat
 import pygame
@@ -149,3 +149,129 @@ class TetrisAgent:
 
         pygame.quit()
         return engine.score
+
+
+class NEATTrainer:
+    """Evolves a population of TetrisAgents across parallel simulated boards."""
+
+    def __init__(
+        self,
+        config_path: Union[str, Path],
+        output_path: Union[str, Path] = Path("models/best_genome.pkl"),
+        grid_rows: int = 3,
+        grid_cols: int = 8,
+        fps: int = 240,
+        headless: bool = False,
+    ) -> None:
+        self.config_path = Path(config_path)
+        self.output_path = Path(output_path)
+        self.grid_rows = grid_rows
+        self.grid_cols = grid_cols
+        self.fps = fps
+        self.headless = headless
+        self.max_visible = grid_rows * grid_cols
+
+        self._surface: Optional[pygame.Surface] = None
+        self._clock: Optional[pygame.time.Clock] = None
+
+    def _init_display(self) -> None:
+        if self.headless:
+            return
+        pygame.init()
+        pygame.display.set_caption("Tetris AI - NEAT Evolution")
+        width = BOARD_PIXEL_WIDTH * self.grid_cols
+        height = BOARD_PIXEL_HEIGHT * self.grid_rows
+        self._surface = pygame.display.set_mode((width, height))
+        self._surface.fill(EMPTY_CELL_COLOR)
+        self._clock = pygame.time.Clock()
+
+    def _evaluate_genomes(
+        self,
+        genomes: List[Tuple[int, Any]],
+        config: neat.Config,
+    ) -> None:
+        active: List[Tuple[TetrisEngine, TetrisAgent, Any]] = []
+
+        for idx, (_, genome) in enumerate(genomes):
+            genome.fitness = 0.0
+            net = neat.nn.FeedForwardNetwork.create(genome, config)
+            agent = TetrisAgent(net)
+            col = idx % self.grid_cols
+            row = idx // self.grid_cols
+            visible = (not self.headless) and (idx < self.max_visible)
+            engine = TetrisEngine(
+                col * BOARD_PIXEL_WIDTH,
+                row * BOARD_PIXEL_HEIGHT,
+                render=visible,
+            )
+            active.append((engine, agent, genome))
+
+        running = True
+        while active and running:
+            if not self.headless:
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        running = False
+
+            if not running:
+                break
+
+            active = [item for item in active if not item[0].game_over]
+            if not active:
+                break
+
+            for idx, (engine, agent, genome) in enumerate(active):
+                if not self.headless and idx < self.max_visible:
+                    engine.render = True
+                    engine.board_x = (idx % self.grid_cols) * BOARD_PIXEL_WIDTH
+                    engine.board_y = (idx // self.grid_cols) * BOARD_PIXEL_HEIGHT
+                else:
+                    engine.render = False
+
+                _, best_pos = agent.choose_best_move(engine)
+                if best_pos is not None and engine.current_piece is not None:
+                    (
+                        engine.current_piece.x,
+                        engine.current_piece.y,
+                        engine.current_piece.rotation,
+                    ) = best_pos
+                    engine.lock_piece()
+
+                genome.fitness = float(engine.score)
+                engine.step(self._surface)
+
+            if not self.headless and self._clock is not None:
+                pygame.display.update()
+                self._clock.tick(self.fps)
+
+        if not running:
+            raise KeyboardInterrupt("Training window closed by user.")
+
+    def train(self, generations: Optional[int] = None) -> Any:
+        """Run NEAT evolution and persist the winning genome to `output_path`."""
+        config = neat.Config(
+            neat.DefaultGenome,
+            neat.DefaultReproduction,
+            neat.DefaultSpeciesSet,
+            neat.DefaultStagnation,
+            str(self.config_path),
+        )
+
+        population = neat.Population(config)
+        population.add_reporter(neat.StdOutReporter(True))
+        population.add_reporter(neat.StatisticsReporter())
+
+        self._init_display()
+        winner = None
+        try:
+            winner = population.run(self._evaluate_genomes, n=generations)
+            self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.output_path, "wb") as handle:
+                pickle.dump(winner, handle)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if not self.headless:
+                pygame.quit()
+
+        return winner
